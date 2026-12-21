@@ -180,13 +180,16 @@ tail ~/.claude-accounts/auto.log             # what failover did and why
 
 The tool only reads tokens. It never refreshes or proxies them; Claude Code
 refreshes each login itself when it is used. For Conductor, the wrapper passes
-the slot's current access token to the Claude process it starts (in that
-process's environment only); nothing is written anywhere.
+the slot’s access token and scopes directly to the bundled Claude process via
+its environment. The wrapper does not print the token, log it, save it in
+state, or pass the refresh token. The environment can be read by processes
+with permission to inspect Claude and may be inherited by its children.
 
 A slot that only serves Conductor never refreshes its own login, so that login
 expires after about 8 hours and its usage becomes unreadable. When that
 happens, `auto` refreshes it the only way Claude Code allows: it sends one tiny
-Haiku prompt through Claude Code on that slot, at most every 30 minutes. That
+Haiku prompt through Claude Code on that slot. Normal checks are limited to
+one per 30 minutes, or once a minute for imminent Conductor expiry. That
 prompt saves nothing and loads no hooks or MCP servers. If a read still fails,
 the last good reading is kept until its reset time, so an account known to be
 used up is never picked.

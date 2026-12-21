@@ -1,44 +1,46 @@
-#!/bin/sh
-# Conductor runs this as claude_code_executable_path. Unlike the CCodex
-# wrapper it never changes CLAUDE_CONFIG_DIR: Conductor mirrors transcripts out
-# of ~/.claude and drops frames from any other config dir. It hands Claude the
-# active slot's login instead, best first:
-#   1. the slot's own login (from `claude-accounts login`), with its real
-#      scopes, so features that need more than inference keep working,
-#      Claude in Chrome included;
-#   2. the slot's setup-token (inference only: no Claude in Chrome);
-#   3. the normal ~/.claude login.
-ROOT="$HOME/.claude-accounts"
-label=$(cat "$ROOT/ACTIVE" 2>/dev/null || echo default)
-if [ "$label" != default ]; then
-  exports=$(python3 "$ROOT/bin/claude-accounts" conductor-env 2>/dev/null || true)
-  if [ -n "$exports" ]; then
-    unset CLAUDE_CODE_OAUTH_TOKEN CLAUDE_CODE_OAUTH_SCOPES CLAUDE_CODE_SUBSCRIPTION_TYPE \
-      CLAUDE_CODE_RATE_LIMIT_TIER CLAUDE_ACCOUNTS_EXPIRES_AT
-    eval "$exports"
-    # Subscription login only; an inherited API key would switch billing to the API.
-    unset ANTHROPIC_API_KEY
-  else
-    # No python3 or an older claude-accounts: the setup-token alone.
-    token=$(security find-generic-password -s claude-accounts-token -a "$label" -w 2>/dev/null || true)
-    if [ -n "$token" ]; then
-      CLAUDE_CODE_OAUTH_TOKEN=$token
-      export CLAUDE_CODE_OAUTH_TOKEN
-      unset CLAUDE_CODE_OAUTH_SCOPES
-      unset ANTHROPIC_API_KEY
-    fi
-  fi
-fi
+#!/usr/bin/env python3
+"""Start Conductor's bundled Claude with the selected login and ~/.claude transcripts."""
+import os
+from pathlib import Path
+import re
+import runpy
+import subprocess
+import sys
 
-# Conductor's own bundled Claude Code, newest version it has downloaded.
-real="${CLAUDE_ACCOUNTS_CONDUCTOR_REAL:-}"
-if [ -z "$real" ]; then
-  base="$HOME/Library/Application Support/com.conductor.app/agent-binaries/claude"
-  version=$(ls "$base" 2>/dev/null | sort -t. -k1,1n -k2,2n -k3,3n | tail -1)
-  real="$base/$version/claude"
-fi
-if [ ! -x "$real" ]; then
-  echo "claude-conductor: Conductor's bundled Claude Code not found" >&2
-  exit 69
-fi
-exec "$real" "$@"
+
+def bundled_claude():
+    base = Path.home() / "Library/Application Support/com.conductor.app/agent-binaries/claude"
+    versions = [p for p in base.glob("*") if re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", p.name)
+                and (p / "claude").is_file() and os.access(p / "claude", os.X_OK)]
+    if not versions:
+        sys.exit("claude-conductor: Conductor's bundled Claude Code not found")
+    return max(versions, key=lambda p: tuple(map(int, p.name.split(".")))) / "claude"
+
+
+def main():
+    # Resolve the destination before reading credentials. Never print shell
+    # exports or run a version-discovery subprocess with the selected token.
+    real = bundled_claude()
+    accounts = runpy.run_path(str(Path(__file__).resolve().with_name("claude-accounts")))
+    label = accounts["active"]()
+    # An inherited API endpoint must not receive a subscription access token.
+    for key in ("ANTHROPIC_BASE_URL", "ANTHROPIC_CUSTOM_HEADERS", "CLAUDE_CONFIG_DIR",
+                "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_SCOPES",
+                "CLAUDE_CODE_SUBSCRIPTION_TYPE", "CLAUDE_CODE_RATE_LIMIT_TIER",
+                "CLAUDE_ACCOUNTS_LABEL", "CLAUDE_ACCOUNTS_EXPIRES_AT",
+                "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"):
+        os.environ.pop(key, None)
+    login = {}
+    if "conductor_env" in accounts:
+        login = accounts["conductor_env"](label)
+    elif label != "default":
+        # A newer wrapper can be copied by 'conductor on' before updating the CLI.
+        result = subprocess.run(["security", "find-generic-password", "-s", "claude-accounts-token",
+                                 "-a", label, "-w"], capture_output=True, text=True, timeout=15)
+        if result.returncode == 0 and result.stdout.strip():
+            login["CLAUDE_CODE_OAUTH_TOKEN"] = result.stdout.strip()
+    os.execve(real, [str(real), *sys.argv[1:]], {**os.environ, **login})
+
+
+if __name__ == "__main__":
+    main()

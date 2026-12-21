@@ -1,6 +1,7 @@
 import contextlib
 import io
 import json
+import os
 import signal
 import sqlite3
 import tempfile
@@ -29,6 +30,7 @@ class FailoverEligibilityTests(unittest.TestCase):
             'read_credentials': lambda label: {'login': True} if credentials else None,
             'conductor_wired': lambda: wired,
             'token_present': lambda label: token,
+            'retire_expiring': lambda state: None,
             'retire_exhausted': lambda state, keep: None,
             'identity': lambda label: None,
             'log': lambda msg: None,
@@ -90,6 +92,7 @@ class QuotaFreshnessTests(unittest.TestCase):
             'read_credentials': lambda label: {'login': True},
             'conductor_wired': lambda: True,
             'token_present': lambda label: True,
+            'retire_expiring': lambda state: None,
             'retire_exhausted': lambda state, keep: None,
             'identity': lambda label: None,
             'log': lambda msg: None,
@@ -299,6 +302,60 @@ class ConductorLoginTests(unittest.TestCase):
     def test_no_login_and_no_token_uses_default(self):
         self.assertEqual(self.env(login_left=None, token=None)[0], {})
 
+    def test_dead_login_is_not_ready_without_fallback(self):
+        ready = MODULE['conductor_ready']
+        with patch.dict(ready.__globals__, {
+            'login_oauth': lambda label: {'accessToken': 'expired', 'expiresAt': 1},
+            'token_present': lambda label: False,
+        }):
+            self.assertFalse(ready('acct2'))
+
+    def test_wrapper_passes_only_access_token_to_bundle_without_shell_or_output(self):
+        main = runpy.run_path(str(Path(__file__).with_name('claude-conductor')))['main']
+        login = {'accessToken': "synthetic 'access'", 'refreshToken': 'synthetic-refresh',
+                 'scopes': self.SCOPES}
+        accounts = {'active': lambda: 'acct2', 'conductor_env': MODULE['conductor_env']}
+        inherited = {'CLAUDE_CODE_OAUTH_TOKEN': 'old', 'CLAUDE_ACCOUNTS_EXPIRES_AT': '1',
+                     'CLAUDE_CODE_SUBSCRIPTION_TYPE': 'old', 'ANTHROPIC_API_KEY': 'other',
+                     'CLAUDE_CONFIG_DIR': 'other', 'CLAUDE_ACCOUNTS_CONDUCTOR_REAL': '/other',
+                     'ANTHROPIC_BASE_URL': 'https://example.invalid'}
+        output = io.StringIO()
+        with patch.dict(os.environ, inherited, clear=True), \
+             patch.dict(main.__globals__, {'bundled_claude': lambda: '/bundle/claude'}), \
+             patch.object(runpy, 'run_path', return_value=accounts), \
+             patch.dict(accounts['conductor_env'].__globals__, {'login_oauth': lambda label: login}), \
+             patch.object(os, 'execve') as launch, \
+             contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+            main()
+        binary, argv, env = launch.call_args.args
+        self.assertEqual(binary, '/bundle/claude')
+        self.assertEqual(output.getvalue(), '')
+        self.assertNotIn(login['accessToken'], str(argv))
+        self.assertNotIn(login['refreshToken'], str(launch.call_args))
+        self.assertEqual(env['CLAUDE_CODE_OAUTH_TOKEN'], login['accessToken'])
+        self.assertEqual(env['CLAUDE_CODE_OAUTH_SCOPES'], ' '.join(self.SCOPES))
+        for key in ('ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL', 'CLAUDE_CONFIG_DIR', 'CLAUDE_CODE_SUBSCRIPTION_TYPE',
+                    'CLAUDE_ACCOUNTS_EXPIRES_AT'):
+            self.assertNotIn(key, env)
+
+    def test_refresh_state_and_log_do_not_contain_credentials(self):
+        fn = MODULE['conductor_env']
+        g = fn.__globals__
+        expired = {'accessToken': 'expired-access', 'refreshToken': 'private-refresh', 'expiresAt': 1}
+        fresh = dict(expired, accessToken='new-access', expiresAt=(g['time'].time() + 4000) * 1000)
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            state = root / 'state.json'
+            with patch.dict(g, {'ROOT': root, 'STATE_FILE': state, 'LOG_FILE': root / 'auto.log',
+                                'login_oauth': unittest.mock.Mock(side_effect=[expired, fresh])}), \
+                 patch.object(g['subprocess'], 'run', return_value=SimpleNamespace(returncode=0)):
+                self.assertEqual(fn('acct2')['CLAUDE_CODE_OAUTH_TOKEN'], 'new-access')
+            self.assertEqual(state.stat().st_mode & 0o077, 0)
+            self.assertIn('acct2', json.loads(state.read_text())['_keepalive'])
+            for path in root.iterdir():
+                for value in ('expired-access', 'new-access', 'private-refresh'):
+                    self.assertNotIn(value, path.read_text())
+
 
 class ExpiringLoginRetirementTests(unittest.TestCase):
     def retire(self, process_left, slot_left, status='idle', refreshed_left=None):
@@ -313,7 +370,7 @@ class ExpiringLoginRetirementTests(unittest.TestCase):
         with patch.dict(g, {
             'claude_runtimes': lambda: [(123, 'acct2')],
             'conductor_login_expiry': lambda pid: now + process_left,
-            'conductor_session_status': lambda pid: status,
+            'conductor_session_status': lambda pid: next(status) if not isinstance(status, str) else status,
             'login_oauth': lambda label: slot[0],
             'keepalive': keepalive,
             'log': lambda msg: None,
@@ -342,6 +399,14 @@ class ExpiringLoginRetirementTests(unittest.TestCase):
 
     def test_busy_chat_is_not_interrupted(self):
         kill, _ = self.retire(process_left=60, slot_left=8 * 3600, status='working')
+        kill.assert_not_called()
+
+    def test_chat_resumed_during_refresh_is_preserved(self):
+        kill, _ = self.retire(60, 60, status=iter(['idle', 'working']), refreshed_left=8 * 3600)
+        kill.assert_not_called()
+
+    def test_newer_but_already_expired_login_is_not_a_replacement(self):
+        kill, _ = self.retire(-3600, -60)
         kill.assert_not_called()
 
 

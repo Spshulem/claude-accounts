@@ -2,8 +2,9 @@
 """claude-accounts - keep several Claude subscriptions logged in and fail over between them.
 
 Each account is a normal, officially-logged-in Claude Code config dir. Switching
-accounts only changes which dir the next Claude process uses; nothing is logged
-out, and no token is ever copied, refreshed, or proxied by this tool.
+accounts changes which dir the next CLI or CCodex process uses. Conductor
+instead receives the selected access token in Claude's environment.
+Claude Code handles login refresh; this tool never forwards refresh tokens.
 
   ~/.claude                    the "default" account (CLAUDE_CONFIG_DIR unset)
   ~/.claude-accounts/<label>/  one dir per extra account. Everything in ~/.claude
@@ -200,9 +201,11 @@ def load_state() -> dict:
 
 def save_state(state: dict) -> None:
     ROOT.mkdir(mode=0o700, exist_ok=True)
-    tmp = STATE_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(state, indent=1))
-    tmp.replace(STATE_FILE)
+    # Several Conductor chats can start while auto is saving its readings.
+    import tempfile
+    with tempfile.NamedTemporaryFile(mode="w", dir=ROOT, delete=False) as tmp:
+        json.dump(state, tmp, indent=1)
+    os.replace(tmp.name, STATE_FILE)
 
 
 def fetch_usage(label: str) -> dict:
@@ -380,9 +383,14 @@ def login_seconds_left(oauth: dict) -> float:
     return float("inf") if not expires else expires / 1000 - time.time()
 
 
+def usable_login(label: str) -> bool:
+    oauth = login_oauth(label)
+    return oauth is not None and login_seconds_left(oauth) > 60
+
+
 def conductor_ready(label: str) -> bool:
     """Conductor can run on this slot: through its own login, or its setup-token."""
-    return label == "default" or login_oauth(label) is not None or token_present(label)
+    return label == "default" or usable_login(label) or token_present(label)
 
 
 def conductor_env(label: str, state: dict | None = None) -> dict:
@@ -586,7 +594,7 @@ def cmd_status(args) -> int:
         else:
             detail = u.get("error", "unknown")
         tok = "" if not conductor_wired() else (
-            "  " if label == "default" else "L " if login_oauth(label) else
+            "  " if label == "default" else "L " if usable_login(label) else
             "T " if token_present(label) else "- ")
         print(f"{mark} {tok}{label:<10} {who:<44} {detail}")
     save_state(state)
@@ -740,6 +748,10 @@ def conductor_session_status(pid: int) -> str | None:
     """Conductor's status for the chat this Claude process serves, or None."""
     import sqlite3
     try:
+        exe = subprocess.run(["ps", "-o", "comm=", "-p", str(pid)],
+                             capture_output=True, text=True, timeout=5).stdout
+        if CONDUCTOR_CLAUDE not in exe:
+            return None
         command = subprocess.run(["ps", "-o", "command=", "-p", str(pid)],
                                  capture_output=True, text=True, timeout=5).stdout
         match = SESSION_ARG_RE.search(command)
@@ -786,11 +798,17 @@ def retire_expiring(state: dict) -> None:
         oauth = login_oauth(label)
         # Claude Code only refreshes a login in its last few minutes, so ask
         # the slot for a newer one only then.
-        if (oauth and login_seconds_left(oauth) - (expires - time.time()) < EXPIRY_RETIRE_S
-                and login_seconds_left(oauth) < KEEPALIVE_NEAR_EXPIRY_S):
+        if oauth and login_seconds_left(oauth) < KEEPALIVE_NEAR_EXPIRY_S:
             keepalive(label, state, force=True)
             oauth = login_oauth(label)
-        if not oauth or login_seconds_left(oauth) - (expires - time.time()) < EXPIRY_RETIRE_S:
+        if not oauth or not oauth.get("expiresAt") or login_seconds_left(oauth) <= 60:
+            continue
+        if oauth["expiresAt"] / 1000 - expires < EXPIRY_RETIRE_S:
+            continue
+        # A refresh can take up to two minutes. Recheck the same runtime
+        # and session immediately before signalling, in case work resumed.
+        if (conductor_login_expiry(pid) != expires
+                or conductor_session_status(pid) not in {"idle", "waiting"}):
             continue
         try:
             os.kill(pid, signal.SIGTERM)
@@ -1043,14 +1061,6 @@ def cmd_token(args) -> int:
     return 0
 
 
-def cmd_conductor_env(args) -> int:
-    """Print `export` lines for the claude-conductor wrapper to eval."""
-    import shlex
-    for key, value in conductor_env(active()).items():
-        print(f"export {key}={shlex.quote(value)}")
-    return 0
-
-
 def conductor_wired() -> bool:
     try:
         text = CONDUCTOR_SETTINGS.read_text()
@@ -1164,8 +1174,6 @@ def main() -> int:
     a.add_argument("--threshold", type=float, help="override every window's switch percent (testing)")
     a.set_defaults(fn=cmd_auto)
     a = sub.add_parser("token"); a.add_argument("label"); a.set_defaults(fn=cmd_token)
-    a = sub.add_parser("conductor-env", help=argparse.SUPPRESS)  # used by the claude-conductor wrapper
-    a.set_defaults(fn=cmd_conductor_env)
     a = sub.add_parser("conductor"); a.add_argument("action", choices=["on", "off"])
     a.set_defaults(fn=cmd_conductor)
     a = sub.add_parser("install"); a.add_argument("--no-agent", action="store_true")
