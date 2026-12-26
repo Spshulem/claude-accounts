@@ -253,7 +253,7 @@ def fetch_usage(label: str) -> dict:
 KEEPALIVE_EVERY_S = 1800
 
 
-def keepalive(label: str, state: dict) -> bool:
+def keepalive(label: str, state: dict, force: bool = False) -> bool:
     """Let Claude Code refresh an idle login by using it once.
 
     A slot that only serves Conductor (via its setup-token) never uses its own
@@ -263,7 +263,8 @@ def keepalive(label: str, state: dict) -> bool:
     user settings, hooks or MCP servers load. Rate-limited per slot.
     """
     stamp = state.setdefault("_keepalive", {})
-    if time.time() - stamp.get(label, 0) < KEEPALIVE_EVERY_S:
+    # Even when forced, at most once a minute per slot.
+    if time.time() - stamp.get(label, 0) < (60 if force else KEEPALIVE_EVERY_S):
         return False
     stamp[label] = time.time()
     env = claude_env(label)
@@ -348,6 +349,77 @@ def tripped(u: dict, override: float | None = None) -> str | None:
 
 
 # ----------------------------------------------------------------- tokens
+
+def token_value(label: str) -> str | None:
+    if label == "default" or platform.system() != "Darwin":
+        return None
+    r = subprocess.run(["security", "find-generic-password", "-s", TOKEN_SERVICE, "-a", label, "-w"],
+                       capture_output=True, text=True, timeout=15)
+    return r.stdout.strip() or None if r.returncode == 0 else None
+
+
+# Conductor's Claude gets a slot's own login (the one `claude-accounts login`
+# made) when it has one, and the setup-token only as a fallback. A setup-token
+# carries the user:inference scope alone, and Claude Code turns features that
+# need more off for it, Claude in Chrome among them. The login's access token
+# lives about 8 hours; Claude Code refreshes it in the slot (see keepalive), and
+# `auto` restarts idle Conductor chats before the copy they started with runs out.
+LOGIN_MIN_LEFT_S = 10 * 60
+EXPIRY_RETIRE_S = 15 * 60
+KEEPALIVE_NEAR_EXPIRY_S = 5 * 60
+
+
+def login_oauth(label: str) -> dict | None:
+    blob = read_credentials(label)
+    oauth = (blob or {}).get("claudeAiOauth") or blob or {}
+    return oauth if oauth.get("accessToken") else None
+
+
+def login_seconds_left(oauth: dict) -> float:
+    expires = oauth.get("expiresAt")
+    return float("inf") if not expires else expires / 1000 - time.time()
+
+
+def conductor_ready(label: str) -> bool:
+    """Conductor can run on this slot: through its own login, or its setup-token."""
+    return label == "default" or login_oauth(label) is not None or token_present(label)
+
+
+def conductor_env(label: str, state: dict | None = None) -> dict:
+    """Environment for a Conductor Claude process on `label` ({} means ~/.claude).
+
+    Never refreshes a token itself. If the slot's login has run out, Claude
+    Code refreshes it in the slot first (keepalive), the same way `auto` does.
+    """
+    if label == "default":
+        return {}
+    oauth = login_oauth(label)
+    if oauth and login_seconds_left(oauth) < LOGIN_MIN_LEFT_S:
+        if state is None:
+            state = load_state()
+        keepalive(label, state, force=True)
+        save_state(state)
+        oauth = login_oauth(label)
+    # A login with a few minutes left still beats the setup-token: `auto`
+    # restarts the chat onto the refreshed login once it goes idle.
+    if oauth and login_seconds_left(oauth) > 60:
+        env = {"CLAUDE_CODE_OAUTH_TOKEN": oauth["accessToken"],
+               "CLAUDE_ACCOUNTS_LABEL": label}
+        scopes = oauth.get("scopes")
+        if isinstance(scopes, list) and scopes:
+            env["CLAUDE_CODE_OAUTH_SCOPES"] = " ".join(scopes)
+        if oauth.get("subscriptionType"):
+            env["CLAUDE_CODE_SUBSCRIPTION_TYPE"] = str(oauth["subscriptionType"])
+        if oauth.get("rateLimitTier"):
+            env["CLAUDE_CODE_RATE_LIMIT_TIER"] = str(oauth["rateLimitTier"])
+        if oauth.get("expiresAt"):
+            env["CLAUDE_ACCOUNTS_EXPIRES_AT"] = str(int(oauth["expiresAt"]))
+        return env
+    token = token_value(label)
+    if token:
+        return {"CLAUDE_CODE_OAUTH_TOKEN": token, "CLAUDE_ACCOUNTS_LABEL": label}
+    return {}
+
 
 def token_present(label: str) -> bool:
     if label == "default" or platform.system() != "Darwin":
@@ -496,7 +568,8 @@ def cmd_status(args) -> int:
         for label in labels():
             u = usage(label, state, force=args.refresh)
             rows.append({"label": label, "active": label == cur, "identity": identity(label),
-                         "token": token_present(label), "usage": u})
+                         "token": token_present(label),
+                         "conductor_ready": conductor_ready(label), "usage": u})
         save_state(state)
         print(json.dumps({"active": cur, "conductor": conductor_wired(), "accounts": rows}))
         return 0
@@ -513,11 +586,14 @@ def cmd_status(args) -> int:
         else:
             detail = u.get("error", "unknown")
         tok = "" if not conductor_wired() else (
-            "  " if label == "default" else ("T " if token_present(label) else "- "))
+            "  " if label == "default" else "L " if login_oauth(label) else
+            "T " if token_present(label) else "- ")
         print(f"{mark} {tok}{label:<10} {who:<44} {detail}")
     save_state(state)
     if conductor_wired():
-        print("\n* = active   T = has a Conductor token   - = needs `claude-accounts token <label>`")
+        print("\n* = active   L = Conductor uses its login (full features, Claude in Chrome)\n"
+              "T = Conductor uses its setup-token (no Claude in Chrome)   "
+              "- = needs `claude-accounts login <label>`")
     else:
         print("\n* = active")
     return 0
@@ -568,8 +644,12 @@ def claude_runtimes() -> list[tuple[int, str]]:
             m = re.search(r"CLAUDE_CONFIG_DIR=(\S+)", env)
             label = Path(m.group(1)).name if m and m.group(1).startswith(str(ROOT)) else "default"
         elif CONDUCTOR_CLAUDE in exe:
+            tagged = re.search(r"(?:^|\s)CLAUDE_ACCOUNTS_LABEL=([a-z0-9][a-z0-9_-]*)(?=\s|$)", env)
             m = re.search(r"CLAUDE_CODE_OAUTH_TOKEN=(\S+)", env)
-            label = tokens.get(m.group(1)) if m else "default"
+            if tagged:
+                label = tagged.group(1)
+            else:
+                label = tokens.get(m.group(1)) if m else "default"
             if label is None:
                 continue
         else:
@@ -656,6 +736,71 @@ def conductor_quota_failed(pid: int) -> bool:
         return False
 
 
+def conductor_session_status(pid: int) -> str | None:
+    """Conductor's status for the chat this Claude process serves, or None."""
+    import sqlite3
+    try:
+        command = subprocess.run(["ps", "-o", "command=", "-p", str(pid)],
+                                 capture_output=True, text=True, timeout=5).stdout
+        match = SESSION_ARG_RE.search(command)
+        if not match:
+            return None
+        sid = match.group(1)
+        db = sqlite3.connect(CONDUCTOR_DB.as_uri() + "?mode=ro", uri=True, timeout=0.5)
+        try:
+            rows = db.execute("SELECT status FROM sessions WHERE id = ? OR claude_session_id = ? LIMIT 2",
+                              (sid, sid)).fetchall()
+        finally:
+            db.close()
+        return rows[0][0] if len(rows) == 1 else None
+    except (OSError, subprocess.TimeoutExpired, sqlite3.Error):
+        return None
+
+
+def conductor_login_expiry(pid: int) -> float | None:
+    """When the login this Conductor process was started with runs out (epoch s)."""
+    env = subprocess.run(["ps", "eww", "-o", "command=", "-p", str(pid)],
+                         capture_output=True, text=True).stdout
+    m = re.search(r"(?:^|\s)CLAUDE_ACCOUNTS_EXPIRES_AT=(\d+)(?=\s|$)", env)
+    return int(m.group(1)) / 1000 if m else None
+
+
+def retire_expiring(state: dict) -> None:
+    """Close idle Conductor processes whose copy of a slot login is running out.
+
+    A process keeps the access token it started with, and only the slot itself
+    can refresh it (Claude Code does that when the login nears its end). Once
+    the slot holds a newer login, closing an idle process lets the next turn
+    start through the wrapper with it; Conductor resumes the chat from disk.
+    Busy chats are left alone, and nothing closes while the slot has no newer
+    login to offer, so a chat is never restarted onto the same expiring token.
+    """
+    import signal
+    n = 0
+    for pid, label in claude_runtimes():
+        expires = conductor_login_expiry(pid)
+        if expires is None or expires - time.time() > EXPIRY_RETIRE_S:
+            continue
+        if conductor_session_status(pid) not in {"idle", "waiting"}:
+            continue
+        oauth = login_oauth(label)
+        # Claude Code only refreshes a login in its last few minutes, so ask
+        # the slot for a newer one only then.
+        if (oauth and login_seconds_left(oauth) - (expires - time.time()) < EXPIRY_RETIRE_S
+                and login_seconds_left(oauth) < KEEPALIVE_NEAR_EXPIRY_S):
+            keepalive(label, state, force=True)
+            oauth = login_oauth(label)
+        if not oauth or login_seconds_left(oauth) - (expires - time.time()) < EXPIRY_RETIRE_S:
+            continue
+        try:
+            os.kill(pid, signal.SIGTERM)
+            n += 1
+        except ProcessLookupError:
+            pass
+    if n:
+        log(f"closed {n} idle Conductor chat process(es) whose login was about to expire")
+
+
 def retire_exhausted(state: dict, keep: str) -> None:
     """Close old-account runtimes with exhausted quota or a confirmed limit error.
 
@@ -710,6 +855,8 @@ def cmd_auto(args) -> int:
     # A carried reading can lose its expired session window. Its remaining
     # weekly percentage does not establish that the account can serve a turn.
     require_fresh = not why and (not cur_u.get("ok") or cur_u.get("stale", False))
+    if not args.dry_run and conductor_wired():
+        retire_expiring(state)
     if not why and not require_fresh:
         if not args.dry_run:
             retire_exhausted(state, keep=cur)
@@ -732,14 +879,14 @@ def cmd_auto(args) -> int:
         fresh = u.get("ok") and not u.get("stale")
         if require_fresh and not fresh:
             continue
-        # A slot without a token can't serve Conductor, which would stay on the
-        # exhausted account; rank those last. Then known headroom beats unknown,
-        # and lower usage beats higher.
+        # A slot with neither a login nor a token can't serve Conductor, which
+        # would stay on the exhausted account; rank those last. Then known
+        # headroom beats unknown, and lower usage beats higher.
         pct = worst_pct(u) if fresh else None
         # Unknown usage ranks behind any known reading. The default account
         # needs no token: Conductor uses ~/.claude for it directly.
         rank = (pct if pct is not None else 95.0) + (
-            1000.0 if conductor_wired() and label != "default" and not token_present(label) else 0.0)
+            1000.0 if conductor_wired() and not conductor_ready(label) else 0.0)
         if best is None or rank < best_pct:
             best, best_pct = label, rank
     save_state(state)
@@ -896,6 +1043,14 @@ def cmd_token(args) -> int:
     return 0
 
 
+def cmd_conductor_env(args) -> int:
+    """Print `export` lines for the claude-conductor wrapper to eval."""
+    import shlex
+    for key, value in conductor_env(active()).items():
+        print(f"export {key}={shlex.quote(value)}")
+    return 0
+
+
 def conductor_wired() -> bool:
     try:
         text = CONDUCTOR_SETTINGS.read_text()
@@ -1009,6 +1164,8 @@ def main() -> int:
     a.add_argument("--threshold", type=float, help="override every window's switch percent (testing)")
     a.set_defaults(fn=cmd_auto)
     a = sub.add_parser("token"); a.add_argument("label"); a.set_defaults(fn=cmd_token)
+    a = sub.add_parser("conductor-env", help=argparse.SUPPRESS)  # used by the claude-conductor wrapper
+    a.set_defaults(fn=cmd_conductor_env)
     a = sub.add_parser("conductor"); a.add_argument("action", choices=["on", "off"])
     a.set_defaults(fn=cmd_conductor)
     a = sub.add_parser("install"); a.add_argument("--no-agent", action="store_true")

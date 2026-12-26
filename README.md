@@ -78,19 +78,33 @@ run `claude-accounts install` again.
 
 ### Conductor
 
-Conductor reads chat transcripts from `~/.claude` only, so it switches with a
-long-lived token per slot instead of a different folder:
+Conductor reads chat transcripts from `~/.claude` only, so it can't switch
+folders the way the CLI does. Instead the wrapper hands Conductor's Claude the
+active slot's login:
 
 ```bash
-claude-accounts token work         # once per slot: browser login, saves a token to the Keychain
+claude-accounts login work         # once per slot (you already did this to add it)
 claude-accounts conductor on       # point Conductor at the wrapper
 claude-accounts conductor off      # undo
 ```
 
+- **The slot's own login comes first.** The wrapper passes its access token
+  with the scopes it really has, so everything that needs more than inference
+  keeps working after a switch, Claude in Chrome
+  included. Claude Code refreshes that login in the slot (see below), and
+  `auto` restarts idle Conductor chats onto the refreshed login before the copy
+  they started with runs out. Busy chats are never interrupted for this.
+- **A setup-token is the fallback** for slots with no login of their own:
+  `claude-accounts token work` saves one to the Keychain. Setup-tokens carry
+  only the `user:inference` scope, and Claude Code turns Claude in Chrome off
+  for them.
+- A slot with neither falls back to the `default` login, so failover ranks
+  those slots last while Conductor is connected.
+
 `conductor on` tests the wrapper first, then sets `claude_code_executable_path`
 in `~/.conductor/settings.toml` after backing up the file. New Conductor chats
-use the active account. A slot without a token falls back to the `default`
-login, so failover ranks token-less slots last while Conductor is connected.
+use the active account. `claude-accounts status` marks each slot `L` (Conductor
+uses its login), `T` (setup-token only) or `-` (not usable by Conductor).
 
 ## Menu bar
 
@@ -143,8 +157,8 @@ tail ~/.claude-accounts/auto.log             # what failover did and why
 - The wrapper `~/.claude-accounts/bin/claude` reads `~/.claude-accounts/ACTIVE`,
   sets `CLAUDE_CONFIG_DIR` and runs the real Claude Code. For CCodex it runs
   CCodex's own pinned copy, so CCodex's version check still passes.
-- Conductor can fail over to a slot with a saved Conductor token even when that
-  slot has no CLI login. A token being present does not prove that it has quota.
+- Conductor can fail over to a slot with its own login or a saved setup-token.
+  A token being present does not prove that it has quota.
 - If the active account's quota cannot be read, automatic failover prefers an
   account with fresh quota and headroom. Cached limits are marked in the menu;
   the title shows `?` when the active account has no current quota reading.
@@ -164,10 +178,12 @@ tail ~/.claude-accounts/auto.log             # what failover did and why
   starts it on the selected account; working chats and selected-account
   processes are preserved.
 
-The tool only reads tokens. It never refreshes, copies or proxies them; Claude
-Code refreshes each login itself when it is used.
+The tool only reads tokens. It never refreshes or proxies them; Claude Code
+refreshes each login itself when it is used. For Conductor, the wrapper passes
+the slot's current access token to the Claude process it starts (in that
+process's environment only); nothing is written anywhere.
 
-A slot that only serves Conductor never uses its own login, so that login
+A slot that only serves Conductor never refreshes its own login, so that login
 expires after about 8 hours and its usage becomes unreadable. When that
 happens, `auto` refreshes it the only way Claude Code allows: it sends one tiny
 Haiku prompt through Claude Code on that slot, at most every 30 minutes. That

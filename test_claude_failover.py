@@ -253,5 +253,97 @@ class ConductorRetirementTests(unittest.TestCase):
                        (self.SID, 'assistant', 'not JSON', 2))
         self.retire([(123, 'old')]).assert_not_called()
 
+class ConductorLoginTests(unittest.TestCase):
+    """Conductor gets a slot's own login (full scopes) before its setup-token."""
+    SCOPES = ['user:inference', 'user:profile']
+
+    def env(self, label='acct2', login_left=8 * 3600, token='sk-ant-oat01-setup', refreshed_left=None):
+        fn = MODULE['conductor_env']
+        g = fn.__globals__
+        logins = [None if login_left is None else {
+            'accessToken': 'sk-ant-oat01-login', 'scopes': self.SCOPES, 'subscriptionType': 'max',
+            'expiresAt': (MODULE['time'].time() + login_left) * 1000}]
+        if refreshed_left is not None:
+            logins.append(dict(logins[0], accessToken='sk-ant-oat01-fresh',
+                               expiresAt=(MODULE['time'].time() + refreshed_left) * 1000))
+        keepalive = unittest.mock.Mock(side_effect=lambda *a, **k: logins.pop(0) if len(logins) > 1 else None)
+        with patch.dict(g, {
+            'login_oauth': lambda label: logins[0],
+            'token_value': lambda label: token,
+            'keepalive': keepalive,
+            'load_state': lambda: {},
+            'save_state': lambda state: None,
+        }):
+            return fn(label), keepalive
+
+    def test_default_uses_its_own_config(self):
+        self.assertEqual(self.env(label='default')[0], {})
+
+    def test_login_wins_over_setup_token_and_carries_scopes(self):
+        env, keepalive = self.env()
+        self.assertEqual(env['CLAUDE_CODE_OAUTH_TOKEN'], 'sk-ant-oat01-login')
+        self.assertEqual(env['CLAUDE_CODE_OAUTH_SCOPES'], 'user:inference user:profile')
+        self.assertEqual(env['CLAUDE_ACCOUNTS_LABEL'], 'acct2')
+        self.assertIn('CLAUDE_ACCOUNTS_EXPIRES_AT', env)
+        keepalive.assert_not_called()
+
+    def test_expiring_login_is_refreshed_by_the_slot_first(self):
+        env, keepalive = self.env(login_left=-60, refreshed_left=8 * 3600)
+        keepalive.assert_called_once()
+        self.assertEqual(env['CLAUDE_CODE_OAUTH_TOKEN'], 'sk-ant-oat01-fresh')
+
+    def test_dead_login_falls_back_to_setup_token(self):
+        env, _ = self.env(login_left=-60)
+        self.assertEqual(env, {'CLAUDE_CODE_OAUTH_TOKEN': 'sk-ant-oat01-setup', 'CLAUDE_ACCOUNTS_LABEL': 'acct2'})
+
+    def test_no_login_and_no_token_uses_default(self):
+        self.assertEqual(self.env(login_left=None, token=None)[0], {})
+
+
+class ExpiringLoginRetirementTests(unittest.TestCase):
+    def retire(self, process_left, slot_left, status='idle', refreshed_left=None):
+        fn = MODULE['retire_expiring']
+        g = fn.__globals__
+        now = MODULE['time'].time()
+        slot = [{'accessToken': 'a', 'expiresAt': (now + slot_left) * 1000}]
+        if refreshed_left is not None:
+            slot.append({'accessToken': 'b', 'expiresAt': (now + refreshed_left) * 1000})
+        keepalive = unittest.mock.Mock(side_effect=lambda *a, **k: slot.pop(0) if len(slot) > 1 else None)
+        kill = unittest.mock.Mock()
+        with patch.dict(g, {
+            'claude_runtimes': lambda: [(123, 'acct2')],
+            'conductor_login_expiry': lambda pid: now + process_left,
+            'conductor_session_status': lambda pid: status,
+            'login_oauth': lambda label: slot[0],
+            'keepalive': keepalive,
+            'log': lambda msg: None,
+        }), patch.object(g['os'], 'kill', kill):
+            fn({})
+        return kill, keepalive
+
+    def test_fresh_process_is_left_alone(self):
+        kill, keepalive = self.retire(process_left=4 * 3600, slot_left=4 * 3600)
+        kill.assert_not_called()
+        keepalive.assert_not_called()
+
+    def test_idle_process_moves_to_an_already_refreshed_login(self):
+        kill, keepalive = self.retire(process_left=60, slot_left=8 * 3600)
+        kill.assert_called_once_with(123, signal.SIGTERM)
+        keepalive.assert_not_called()
+
+    def test_slot_is_refreshed_before_the_idle_process_moves(self):
+        kill, keepalive = self.retire(process_left=60, slot_left=60, refreshed_left=8 * 3600)
+        keepalive.assert_called_once()
+        kill.assert_called_once_with(123, signal.SIGTERM)
+
+    def test_never_restarted_onto_the_same_expiring_login(self):
+        kill, _ = self.retire(process_left=60, slot_left=60)
+        kill.assert_not_called()
+
+    def test_busy_chat_is_not_interrupted(self):
+        kill, _ = self.retire(process_left=60, slot_left=8 * 3600, status='working')
+        kill.assert_not_called()
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -1,19 +1,32 @@
 #!/bin/sh
 # Conductor runs this as claude_code_executable_path. Unlike the CCodex
 # wrapper it never changes CLAUDE_CONFIG_DIR: Conductor mirrors transcripts out
-# of ~/.claude and drops frames from any other config dir. It switches accounts
-# with the slot's long-lived token instead, and falls back to the normal
-# ~/.claude login whenever the active slot has none.
+# of ~/.claude and drops frames from any other config dir. It hands Claude the
+# active slot's login instead, best first:
+#   1. the slot's own login (from `claude-accounts login`), with its real
+#      scopes, so features that need more than inference keep working,
+#      Claude in Chrome included;
+#   2. the slot's setup-token (inference only: no Claude in Chrome);
+#   3. the normal ~/.claude login.
 ROOT="$HOME/.claude-accounts"
 label=$(cat "$ROOT/ACTIVE" 2>/dev/null || echo default)
 if [ "$label" != default ]; then
-  token=$(security find-generic-password -s claude-accounts-token -a "$label" -w 2>/dev/null || true)
-  if [ -n "$token" ]; then
-    CLAUDE_CODE_OAUTH_TOKEN=$token
-    export CLAUDE_CODE_OAUTH_TOKEN
-    unset CLAUDE_CODE_OAUTH_SCOPES
+  exports=$(python3 "$ROOT/bin/claude-accounts" conductor-env 2>/dev/null || true)
+  if [ -n "$exports" ]; then
+    unset CLAUDE_CODE_OAUTH_TOKEN CLAUDE_CODE_OAUTH_SCOPES CLAUDE_CODE_SUBSCRIPTION_TYPE \
+      CLAUDE_CODE_RATE_LIMIT_TIER CLAUDE_ACCOUNTS_EXPIRES_AT
+    eval "$exports"
     # Subscription login only; an inherited API key would switch billing to the API.
     unset ANTHROPIC_API_KEY
+  else
+    # No python3 or an older claude-accounts: the setup-token alone.
+    token=$(security find-generic-password -s claude-accounts-token -a "$label" -w 2>/dev/null || true)
+    if [ -n "$token" ]; then
+      CLAUDE_CODE_OAUTH_TOKEN=$token
+      export CLAUDE_CODE_OAUTH_TOKEN
+      unset CLAUDE_CODE_OAUTH_SCOPES
+      unset ANTHROPIC_API_KEY
+    fi
   fi
 fi
 

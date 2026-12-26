@@ -234,8 +234,8 @@ def render(refresh: bool) -> None:
             if not a["active"] and u.get("ok"):
                 line(f"   ↪ Switch Claude to {a['label']}", bash=str(CLAUDE_ACCOUNTS),
                      param1="use", param2=a["label"], terminal="false", refresh="true", size=11)
-            if c.get("conductor") and a["label"] != "default" and not a["token"]:
-                line(f"   ⚠ no Conductor token: claude-accounts token {a['label']}", color="#ff9f0a", size=11)
+            if c.get("conductor") and a["label"] != "default" and not a.get("conductor_ready", a["token"]):
+                line(f"   ⚠ not ready for Conductor: claude-accounts login {a['label']}", color="#ff9f0a", size=11)
 
     # Codex (only when configured)
     if x_configured:
